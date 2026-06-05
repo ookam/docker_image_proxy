@@ -1,0 +1,5 @@
+.env
+.DS_Store
+/github-actions-deploy*
+/id_*
+/*.pem

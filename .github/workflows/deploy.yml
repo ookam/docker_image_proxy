@@ -1,0 +1,124 @@
+name: Deploy
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      bootstrap_docker:
+        description: Install Docker on the VPS before deploying
+        required: false
+        type: boolean
+        default: false
+
+concurrency:
+  group: deploy-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    env:
+      DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+      DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+      DEPLOY_PORT: ${{ secrets.DEPLOY_PORT }}
+      DEPLOY_PATH: ${{ secrets.DEPLOY_PATH }}
+      DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+      DEPLOY_SSH_HOST_KEY: ${{ secrets.DEPLOY_SSH_HOST_KEY }}
+      BOOTSTRAP_DOCKER: ${{ secrets.BOOTSTRAP_DOCKER }}
+      IMGPROXY_ALLOWED_SOURCES: ${{ secrets.IMGPROXY_ALLOWED_SOURCES }}
+      IMGPROXY_KEY: ${{ secrets.IMGPROXY_KEY }}
+      IMGPROXY_SALT: ${{ secrets.IMGPROXY_SALT }}
+      IMGPROXY_VERSION: ${{ secrets.IMGPROXY_VERSION }}
+      IMGPROXY_LISTEN_ADDR: ${{ secrets.IMGPROXY_LISTEN_ADDR }}
+      IMGPROXY_PUBLIC_PORT: ${{ secrets.IMGPROXY_PUBLIC_PORT }}
+      IMGPROXY_ALLOW_UNSAFE_URLS: ${{ secrets.IMGPROXY_ALLOW_UNSAFE_URLS }}
+      IMGPROXY_TTL: ${{ secrets.IMGPROXY_TTL }}
+      IMGPROXY_USE_ETAG: ${{ secrets.IMGPROXY_USE_ETAG }}
+      IMGPROXY_USE_LAST_MODIFIED: ${{ secrets.IMGPROXY_USE_LAST_MODIFIED }}
+      IMGPROXY_MAX_SRC_RESOLUTION: ${{ secrets.IMGPROXY_MAX_SRC_RESOLUTION }}
+      IMGPROXY_MAX_SRC_FILE_SIZE: ${{ secrets.IMGPROXY_MAX_SRC_FILE_SIZE }}
+      IMGPROXY_MAX_ANIMATION_FRAMES: ${{ secrets.IMGPROXY_MAX_ANIMATION_FRAMES }}
+      IMGPROXY_STRIP_METADATA: ${{ secrets.IMGPROXY_STRIP_METADATA }}
+      IMGPROXY_ALLOWED_PROCESSING_OPTIONS: ${{ secrets.IMGPROXY_ALLOWED_PROCESSING_OPTIONS }}
+      IMGPROXY_ALLOW_LOOPBACK_SOURCE_ADDRESSES: ${{ secrets.IMGPROXY_ALLOW_LOOPBACK_SOURCE_ADDRESSES }}
+      IMGPROXY_ALLOW_PRIVATE_SOURCE_ADDRESSES: ${{ secrets.IMGPROXY_ALLOW_PRIVATE_SOURCE_ADDRESSES }}
+      IMGPROXY_ALLOW_LINK_LOCAL_SOURCE_ADDRESSES: ${{ secrets.IMGPROXY_ALLOW_LINK_LOCAL_SOURCE_ADDRESSES }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Validate required secrets
+        run: |
+          set -euo pipefail
+          missing=0
+          for name in DEPLOY_HOST DEPLOY_SSH_KEY IMGPROXY_ALLOWED_SOURCES IMGPROXY_KEY IMGPROXY_SALT; do
+            if [[ -z "${!name:-}" ]]; then
+              echo "::error::Missing required GitHub secret: ${name}"
+              missing=1
+            fi
+          done
+          exit "${missing}"
+
+      - name: Install client tools
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y rsync openssh-client
+
+      - name: Configure SSH
+        run: |
+          set -euo pipefail
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          printf '%s\n' "${DEPLOY_SSH_KEY}" | tr -d '\r' > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          if [[ -n "${DEPLOY_SSH_HOST_KEY:-}" ]]; then
+            printf '%s\n' "${DEPLOY_SSH_HOST_KEY}" | tr -d '\r' >> ~/.ssh/known_hosts
+          else
+            ssh-keyscan -p "${DEPLOY_PORT:-22}" -H "${DEPLOY_HOST}" >> ~/.ssh/known_hosts
+          fi
+          {
+            echo "Host *"
+            echo "  IdentityFile ~/.ssh/deploy_key"
+            echo "  IdentitiesOnly yes"
+          } >> ~/.ssh/config
+
+      - name: Write imgproxy environment
+        run: |
+          set -euo pipefail
+          cat > .env <<EOF
+          IMGPROXY_ALLOWED_SOURCES=${IMGPROXY_ALLOWED_SOURCES}
+          IMGPROXY_KEY=${IMGPROXY_KEY}
+          IMGPROXY_SALT=${IMGPROXY_SALT}
+          IMGPROXY_VERSION=${IMGPROXY_VERSION:-latest}
+          IMGPROXY_LISTEN_ADDR=${IMGPROXY_LISTEN_ADDR:-0.0.0.0}
+          IMGPROXY_PUBLIC_PORT=${IMGPROXY_PUBLIC_PORT:-80}
+          IMGPROXY_ALLOW_UNSAFE_URLS=${IMGPROXY_ALLOW_UNSAFE_URLS:-false}
+          IMGPROXY_TTL=${IMGPROXY_TTL:-31536000}
+          IMGPROXY_USE_ETAG=${IMGPROXY_USE_ETAG:-true}
+          IMGPROXY_USE_LAST_MODIFIED=${IMGPROXY_USE_LAST_MODIFIED:-true}
+          IMGPROXY_MAX_SRC_RESOLUTION=${IMGPROXY_MAX_SRC_RESOLUTION:-50}
+          IMGPROXY_MAX_SRC_FILE_SIZE=${IMGPROXY_MAX_SRC_FILE_SIZE:-52428800}
+          IMGPROXY_MAX_ANIMATION_FRAMES=${IMGPROXY_MAX_ANIMATION_FRAMES:-1}
+          IMGPROXY_STRIP_METADATA=${IMGPROXY_STRIP_METADATA:-true}
+          IMGPROXY_ALLOWED_PROCESSING_OPTIONS=${IMGPROXY_ALLOWED_PROCESSING_OPTIONS:-resize,size,width,height,dpr,gravity,format,quality,background,blur,sharpen,rotate}
+          IMGPROXY_ALLOW_LOOPBACK_SOURCE_ADDRESSES=${IMGPROXY_ALLOW_LOOPBACK_SOURCE_ADDRESSES:-false}
+          IMGPROXY_ALLOW_PRIVATE_SOURCE_ADDRESSES=${IMGPROXY_ALLOW_PRIVATE_SOURCE_ADDRESSES:-false}
+          IMGPROXY_ALLOW_LINK_LOCAL_SOURCE_ADDRESSES=${IMGPROXY_ALLOW_LINK_LOCAL_SOURCE_ADDRESSES:-false}
+          EOF
+          sed -i 's/^          //' .env
+
+      - name: Deploy to VPS
+        run: |
+          set -euo pipefail
+          chmod +x scripts/deploy.sh scripts/install-docker-ubuntu.sh
+
+          bootstrap="${BOOTSTRAP_DOCKER:-0}"
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" && "${{ inputs.bootstrap_docker }}" == "true" ]]; then
+            bootstrap="1"
+          fi
+
+          BOOTSTRAP_DOCKER="${bootstrap}" ./scripts/deploy.sh
